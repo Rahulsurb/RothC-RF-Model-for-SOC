@@ -1,0 +1,234 @@
+# === convert_messy_crop_csv_to_tidy.R ===
+# Purpose: transform "classified crops" wide CSV (gov portal style) into tidy
+# district_crop_yields_2003_2024.csv (one row per district × crop × year)
+#
+# Output columns:
+# state,district,crop,year,area_ha,production_t,yield_t_ha,season,harvest_month,irrigation_fraction,notes
+#
+# Edit input_file below to your CSV filename and run.
+
+library(tidyverse)
+library(janitor)
+library(stringr)
+library(readr)
+library(zoo)
+
+# --------- USER: set file names ---------
+input_file <- "Classified_Crops_Data"   # <- change if needed
+output_file <- "district_crop_yields_2003_2024.csv"
+col_preview_file <- "column_preview.csv"
+
+# --------- Read raw CSV robustly ---------
+cat("Reading:", input_file, "\n")
+raw <- read_csv(input_file, guess_max = 20000, show_col_types = FALSE) %>% clean_names()
+cat("Raw shape:", nrow(raw), "rows x", ncol(raw), "cols\n\n")
+
+# Save a column preview in case we need manual help
+tibble(colname = colnames(raw)) %>% write_csv(col_preview_file)
+cat("Saved column preview to", col_preview_file, "\n\n")
+
+# --------- Heuristic detection of year-like tokens in column names ---------
+cols <- colnames(raw)
+# tokens like "2000" or "2000 - 2001" or "2000_01"
+year_token1 <- str_extract(cols, "\\d{4} ?[-_ ]?\\d{0,4}")
+year_token2 <- str_extract(cols, "\\b(19|20)\\d{2}\\b")
+tokens <- unique(na.omit(c(year_token1, year_token2)))
+tokens <- tokens[str_detect(tokens, "\\d{4}")]
+tokens <- tokens[!tokens %in% c("")]
+if(length(tokens) == 0){
+  stop("No year-like tokens detected in column names. Open 'column_preview.csv' and paste the first ~40 column names here so I can adapt.")
+}
+cat("Detected year tokens (examples):", paste(head(tokens, 12), collapse = ", "), "\n\n")
+
+# --------- Identify identifier columns region (assume first 3 cols contain State/Crop/District info) ---------
+id_cols <- cols[1:min(3, length(cols))]
+cat("Assuming identifier columns:", paste(id_cols, collapse = ", "), "\n\n")
+work <- raw %>% mutate(row_id = row_number())
+
+# --------- Detect rows that are crop header rows vs data rows
+# Idea: crop header rows typically have NA or non-numeric values across year columns.
+year_cols <- cols[ sapply(cols, function(nm) any(str_detect(nm, paste0(tokens, collapse="|")))) ]
+if(length(year_cols) < 3){
+  # fallback: find columns containing 'area' or 'production' or 'yield' as year columns
+  year_cols <- cols[str_detect(cols, regex("area|production|yield|tonne|yield", ignore_case = TRUE))]
+}
+if(length(year_cols) == 0){
+  stop("Could not detect year-related columns automatically. Check column_preview.csv and supply guidance.")
+}
+cat("Detected year-related columns (sample):", paste(head(year_cols, 20), collapse = ", "), "\n\n")
+
+# Mark rows that have any numeric-like entry in the year-related columns
+row_has_year_data <- apply(work[ , year_cols, drop=FALSE], 1, function(r){
+  any(!is.na(r) & r != "" & !is.nan(suppressWarnings(as.numeric(as.character(r)))))
+})
+
+# crop header flag: row that likely contains crop name (no numeric year entries)
+crop_header_flag <- !row_has_year_data
+
+# Heuristic: choose crop header column among id_cols as the one whose values in crop_header rows are most alphabetic
+alpha_counts <- sapply(id_cols, function(cn){
+  vals <- as.character(work[[cn]][crop_header_flag])
+  sum(str_detect(vals, "[A-Za-z]"), na.rm = TRUE)
+})
+crop_col <- id_cols[which.max(alpha_counts)]
+cat("Heuristic selected crop header column:", crop_col, "\n")
+
+# Heuristic: district column is one of the other id_cols which frequently has numeric prefix like "1. District"
+other_ids <- setdiff(id_cols, crop_col)
+if(length(other_ids) == 0) other_ids <- id_cols
+district_scores <- sapply(other_ids, function(cn){
+  vals <- as.character(work[[cn]])
+  sum(str_detect(vals, "^\\s*\\d+\\.?\\s+"), na.rm = TRUE)
+})
+district_col <- other_ids[ which.max(district_scores) ]
+cat("Heuristic selected district column:", district_col, "\n\n")
+
+# Create crop_temp by filling down crop header values
+work <- work %>%
+  mutate(crop_temp = NA_character_) %>%
+  mutate(crop_temp = if_else(crop_header_flag, as.character(.data[[crop_col]]), NA_character_)) %>%
+  fill(crop_temp, .direction = "down")
+
+# Create district_temp: use district_col, fallback to other id col if needed
+work <- work %>%
+  mutate(district_temp = as.character(.data[[district_col]]))
+if(length(other_ids) > 1){
+  alt_col <- other_ids[other_ids != district_col][1]
+  work <- work %>% mutate(district_temp = if_else(is.na(district_temp) | district_temp == "", as.character(.data[[alt_col]]), district_temp))
+}
+# clean district prefixes like "2. Hamirpur" -> "Hamirpur"
+work <- work %>% mutate(district_temp = str_remove(district_temp, "^\\s*\\d+\\s*\\.?\\s*"),
+                        district_temp = str_squish(district_temp))
+
+# If state exists in a column beyond first 3, try to capture it; otherwise leave NA
+state_col <- ifelse(any(str_detect(cols, regex("^state$|state_name", ignore_case = TRUE))), cols[str_detect(cols, regex("^state$|state_name", ignore_case = TRUE))][1], NA_character_)
+if(!is.na(state_col)){
+  work$state_temp <- as.character(work[[state_col]])
+} else { work$state_temp <- NA_character_ }
+
+# --------- Map year tokens to area/production/yield columns
+mapped_years <- list()
+for(tok in tokens){
+  pat_area  <- regex(paste0(tok, ".*area"), ignore_case = TRUE)
+  pat_prod  <- regex(paste0(tok, ".*production|", tok, ".*prod"), ignore_case = TRUE)
+  pat_yield <- regex(paste0(tok, ".*yield|", tok, ".*yld"), ignore_case = TRUE)
+  # try strict, then looser matching
+  col_area <- cols[str_detect(cols, pat_area)]
+  col_prod <- cols[str_detect(cols, pat_prod)]
+  col_yld  <- cols[str_detect(cols, pat_yield)]
+  if(length(col_area) == 0) col_area <- cols[str_detect(cols, tok) & str_detect(cols, regex("area", ignore_case = TRUE))]
+  if(length(col_prod) == 0) col_prod <- cols[str_detect(cols, tok) & str_detect(cols, regex("production|prod", ignore_case = TRUE))]
+  if(length(col_yld) == 0)  col_yld  <- cols[str_detect(cols, tok) & str_detect(cols, regex("yield|yld", ignore_case = TRUE))]
+  mapped_years[[tok]] <- list(area = if(length(col_area)>0) col_area[1] else NA,
+                              production = if(length(col_prod)>0) col_prod[1] else NA,
+                              yield = if(length(col_yld)>0) col_yld[1] else NA)
+}
+
+# Drop entries where all three are NA
+mapped_years <- keep(mapped_years, ~ !all(is.na(.x$area) & is.na(.x$production) & is.na(.x$yield)))
+if(length(mapped_years) == 0){
+  # Save preview and stop for manual assistance
+  tibble(colname = cols) %>% write_csv(col_preview_file)
+  stop("Could not auto-map year->area/production/yield columns. I saved 'column_preview.csv'. Paste first ~30 column names here and I will adapt the mapping.")
+}
+cat("Mapped", length(mapped_years), "year-groups. Example mapping for first group:\n")
+print(mapped_years[[1]])
+cat("\n")
+
+# --------- Build long dataframe by extracting mapped columns per token
+long_list <- list()
+for(tok in names(mapped_years)){
+  m <- mapped_years[[tok]]
+  area_col <- m$area
+  prod_col <- m$production
+  yld_col  <- m$yield
+  tmp <- work %>% select(row_id, crop_temp, district_temp, state_temp)
+  # add numeric columns if exist, else NA
+  tmp <- tmp %>% mutate(
+    year_token = tok,
+    area_ha = if(!is.na(area_col)) as.numeric(.data[[area_col]]) else NA_real_,
+    production_t = if(!is.na(prod_col)) as.numeric(.data[[prod_col]]) else NA_real_,
+    yield_t_ha = if(!is.na(yld_col)) as.numeric(.data[[yld_col]]) else NA_real_
+  )
+  long_list[[tok]] <- tmp
+}
+tidy_long <- bind_rows(long_list)
+
+# Keep only rows where at least one of area/production/yield is non-NA (i.e., actual data rows)
+tidy_long <- tidy_long %>% filter(!(is.na(area_ha) & is.na(production_t) & is.na(yield_t_ha)))
+
+# Clean and standardize columns
+tidy_long <- tidy_long %>% transmute(
+  state = state_temp,
+  district = str_squish(as.character(district_temp)),
+  crop = str_squish(as.character(crop_temp)),
+  year = str_extract(year_token, "\\d{4}") %>% as.integer(),
+  area_ha = as.numeric(area_ha),
+  production_t = as.numeric(production_t),
+  yield_t_ha = as.numeric(yield_t_ha)
+)
+
+# Derive yield if missing and area+production exist
+tidy_long <- tidy_long %>% mutate(
+  yield_t_ha = if_else(is.na(yield_t_ha) & !is.na(production_t) & !is.na(area_ha) & area_ha > 0,
+                       production_t / area_ha, yield_t_ha),
+  production_t = if_else(is.na(production_t) & !is.na(yield_t_ha) & !is.na(area_ha),
+                         yield_t_ha * area_ha, production_t)
+)
+
+# Standard cleaning: remove rows with empty crop or district
+tidy_long <- tidy_long %>% filter(!is.na(crop) & crop != "" & !is.na(district) & district != "")
+
+# Keep only years 2003-2024 (user requested baseline); if your CSV has different range adjust here
+tidy_long <- tidy_long %>% filter(year >= 2003 & year <= 2024)
+
+# Final: compute area==0 across series per district×crop to mark absent crops if needed (optional)
+presence_tbl <- tidy_long %>% group_by(district, crop) %>% summarise(total_area = sum(coalesce(area_ha,0)), .groups="drop")
+
+# If total_area == 0 across years, we consider crop absent — but keep rows (yield will be NA/0 later)
+absent_crops <- presence_tbl %>% filter(total_area == 0)
+
+# Now impute isolated missing yields (linear interpolation per district×crop), fill ends with LOCF, finally district mean
+tidy_long <- tidy_long %>% arrange(district, crop, year) %>%
+  group_by(district, crop) %>%
+  mutate(
+    yield_t_ha = if_else(is.na(yield_t_ha) & !is.na(production_t) & !is.na(area_ha) & area_ha > 0, production_t/area_ha, yield_t_ha),
+    yield_interp = zoo::na.approx(yield_t_ha, x = year, na.rm = FALSE),
+    yield_fill = na.locf(yield_interp, na.rm = FALSE, fromLast = FALSE),
+    yield_fill = na.locf(yield_fill, na.rm = FALSE, fromLast = TRUE),
+    yield_final = if_else(is.na(yield_fill), mean(yield_t_ha, na.rm = TRUE), yield_fill),
+    yield_final = if_else(is.na(yield_final), 0, yield_final),   # final fallback 0 if nothing available
+    yield_t_ha = yield_final
+  ) %>% ungroup() %>% select(-yield_interp, -yield_fill, -yield_final)
+
+# If area==0 across years (absent crop), keep yield=0
+tidy_long <- tidy_long %>% left_join(presence_tbl, by = c("district", "crop")) %>%
+  mutate(yield_t_ha = if_else(total_area == 0, 0, yield_t_ha)) %>%
+  select(-total_area)
+
+# Add optional columns (season, harvest_month etc.) as NA placeholders
+tidy_long <- tidy_long %>% mutate(
+  season = NA_character_,
+  harvest_month = NA_integer_,
+  irrigation_fraction = NA_real_,
+  notes = NA_character_
+)
+
+# Reorder columns to final schema
+final_df <- tidy_long %>% select(state, district, crop, year, area_ha, production_t, yield_t_ha,
+                                 season, harvest_month, irrigation_fraction, notes)
+
+# Final cleaning: standardize capitalization of crop and district
+final_df <- final_df %>% mutate(
+  district = str_to_title(str_squish(district)),
+  crop = str_to_title(str_squish(crop))
+)
+
+# Write output
+readr::write_csv(final_df, output_file)
+cat("Wrote final tidy CSV to:", output_file, "with", nrow(final_df), "rows.\n\n")
+
+# Show sample
+print(head(final_df, 40))
+
+# End of script
